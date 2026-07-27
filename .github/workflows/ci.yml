@@ -47,62 +47,51 @@ jobs:
       - name: Go test
         run: go test ./...
 
-  # Sanity-check that the image builds before we deploy. The real build happens
-  # on the VPS (docker compose up --build); this catches a broken Dockerfile in
-  # CI instead of on the server.
-  docker:
+  # Build and publish the image to GHCR. The VPS never builds: deploys are done
+  # by immutable digest through deployctl (see the vps-infra repo).
+  image:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@v6
-      - name: Validate image build (no run)
-        run: docker compose build
 
-  # Deploy only on push to main, after the gates pass. No Kamal, no registry:
-  # the runner SSHes to the VPS through the Cloudflare Tunnel and runs
-  # git reset --hard + docker compose up -d --build (mirrors jpad). The build
-  # happens on the VPS; the image is never pushed anywhere.
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/arthur-queiroz/jinitializr:latest
+
+  # Deploy by digest via deployctl. The SSH key is locked to this exact command
+  # by ForceCommand on the VPS (user deploy-jinitializr, no shell, no other
+  # app). Rollback on healthcheck failure is automatic.
   #
   # Guard: deploy stays OFF until the infra is ready. Flip it on by setting the
   # repository variable DEPLOY_ENABLED=true (Settings -> Secrets and variables
   # -> Actions -> Variables). Until then this job is skipped, not failed.
   deploy:
-    needs: [build, docker]
-    if: >-
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' &&
-      vars.DEPLOY_ENABLED == 'true'
+    needs: image
+    if: vars.DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
+    environment: production
 
     steps:
-      - uses: webfactory/ssh-agent@v0.9.0
+      - uses: appleboy/ssh-action@v1
         with:
-          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
-
-      - name: Install cloudflared
-        run: |
-          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o "$RUNNER_TEMP/cloudflared"
-          sudo install -m 0755 "$RUNNER_TEMP/cloudflared" /usr/local/bin/cloudflared
-
-      - name: SSH via Cloudflare Tunnel
-        run: |
-          mkdir -p ~/.ssh
-          cat >> ~/.ssh/config <<'EOF'
-          Host 187.127.34.186
-            User root
-            ProxyCommand cloudflared access ssh --hostname ssh.devarthur.com.br
-            StrictHostKeyChecking accept-new
-          EOF
-
-      - name: Deploy to VPS
-        run: |
-          ssh root@187.127.34.186 '
-            set -e
-            if [ ! -d /opt/jinitializr/.git ]; then
-              git clone https://github.com/Arthur-Queiroz/jinitializr /opt/jinitializr
-            fi
-            cd /opt/jinitializr
-            git fetch --all
-            git reset --hard origin/main
-            docker compose up -d --build
-            docker compose ps
-          '
+          host: 187.127.34.186
+          username: deploy-jinitializr
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: deployctl release jinitializr ${{ needs.image.outputs.digest }}
